@@ -1,0 +1,28 @@
+.visualization-3d {
+  background: linear-gradient(135deg, rgba(15, 15, 35, 0.9) 0%, rgba(26, 26, 46, 0.9) 100%);
+  border: 1px solid rgba(0, 255, 255, 0.3);
+  border-radius: 16px;
+  padding: 1.5rem;
+  box-shadow: 0 8px 32px rgba(0, 255, 255, 0.1);
+  backdrop-filter: blur(10px);
+  height: 600px;
+  display: flex;
+  flex-direction: column;
+}
+
+.viz-controls {
+  font-size: 0.8rem;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.control-hint {
+  font-style: italic;
+}
+
+.canvas-3d-container {
+  flex: 1;
+  background: rgba(0, 0, 0, 0.3);
+  border-radius: 8px;
+  overflow: hidden;
+  position: relative;
+}
