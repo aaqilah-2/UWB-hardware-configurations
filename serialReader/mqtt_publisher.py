@@ -6,7 +6,7 @@ from collections import deque
 import paho.mqtt.client as mqtt
 
 # -------------------- CONFIG --------------------
-PORT = "COM9"
+PORT = "/dev/tty.usbmodem1101"
 BAUD = 115200
 
 # MQTT Configuration
@@ -30,7 +30,7 @@ FORCE_SLOT = None  # e.g. 1
 TARGET_TAG_ID = None  # e.g. 0x0002
 
 # Averaging: number of measurements to average
-N_SAMPLES = 5
+N_SAMPLES = 1
 
 # Max time allowed to collect N samples (seconds)
 COLLECT_TIMEOUT_S = 1.0
@@ -74,15 +74,15 @@ def extract_frames(buf: bytearray):
 # -------------------- PARSING --------------------
 def parse_measurement(frame: bytes):
     """
-    Parses one CmdM frame and returns:
-      tagid, seq, slot_index, measured_m, corrected_m, mask, kal_en, ancid
+    Parses one CmdM frame and returns a list of all valid measurements:
+      [(tagid, seq, slot_index, measured_m, corrected_m, mask, kal_en, ancid), ...]
     """
     ln = frame[6]
     payload = frame[7:7 + ln]
 
     # Need at least timer(4)+tagid(2)+ancid(2)+seq(1)+mask(1)+raw(32) = 44 bytes
     if len(payload) < 44:
-        return None
+        return []
 
     tagid = struct.unpack_from("<H", payload, 4)[0]
     ancid = struct.unpack_from("<H", payload, 2)[0]  # Anchor ID
@@ -112,14 +112,16 @@ def parse_measurement(frame: bytes):
     else:
         slots = [i for i in range(8) if (mask & (1 << i))]
 
+    # Return ALL valid measurements, not just the first one
+    results = []
     for i in slots:
         mm = kal_mm[i] if kal_en == 1 else raw_mm[i]
         if mm > 0:
             measured_m = mm / 1000.0
             corrected_m = (A_CORR * measured_m) + B_CORR
-            return tagid, seq, i, measured_m, corrected_m, mask, kal_en, ancid
+            results.append((tagid, seq, i, measured_m, corrected_m, mask, kal_en, ancid))
 
-    return tagid, seq, None, None, None, mask, kal_en, ancid
+    return results
 
 
 # -------------------- AVERAGING LOGIC --------------------
@@ -217,6 +219,8 @@ def main():
     buf = bytearray()
     # Create an averager per anchor
     averagers = {}
+    # Track last published sequence per anchor to prevent duplicates
+    last_seq = {}
 
     print(f"✓ Opened {PORT} @ {BAUD} 8N1.")
     print(f"✓ Correction: corrected_m = {A_CORR} * measured_m + ({B_CORR})")
@@ -231,56 +235,69 @@ def main():
             buf.extend(ser.read(1024))
 
             for fr in extract_frames(buf):
-                parsed = parse_measurement(fr)
-                if not parsed:
+                measurements = parse_measurement(fr)
+                if not measurements:
                     continue
 
-                tagid, seq, slot, measured_m, corrected_m, mask, kal_en, ancid = parsed
+                # Process each measurement (one per anchor) in the frame
+                for measurement in measurements:
+                    tagid, seq, slot, measured_m, corrected_m, mask, kal_en, ancid = measurement
 
-                # Tag filter
-                if TARGET_TAG_ID is not None and tagid != TARGET_TAG_ID:
-                    continue
+                    # Tag filter
+                    if TARGET_TAG_ID is not None and tagid != TARGET_TAG_ID:
+                        continue
 
-                # If no valid distance in this frame
-                if corrected_m is None or slot is None:
-                    continue
+                    # If no valid distance in this frame
+                    if corrected_m is None or slot is None:
+                        continue
+                    
+                    # Debug: Show which slots are active (only once per frame)
+                    if seq % 50 == 0 and slot == 1:  # Print only for first slot to avoid duplicates
+                        active_slots = [i for i in range(8) if (mask & (1 << i))]
+                        print(f"[DEBUG] Mask: 0x{mask:02X} | Active slots: {active_slots}")
 
-                # Use ancid (anchor ID) to create unique averagers per anchor
-                anchor_key = f"anchor_{ancid}"
-                if anchor_key not in averagers:
-                    averagers[anchor_key] = SampleAverager(N_SAMPLES, COLLECT_TIMEOUT_S)
+                    # Use slot number to create unique averagers per anchor
+                    anchor_key = f"slot_{slot}"
+                    if anchor_key not in averagers:
+                        averagers[anchor_key] = SampleAverager(N_SAMPLES, COLLECT_TIMEOUT_S)
 
-                avg = averagers[anchor_key]
-                ready = avg.add(corrected_m)
+                    # Skip if we just processed this exact sequence for this anchor
+                    if anchor_key in last_seq and last_seq[anchor_key] == seq:
+                        continue
+                    
+                    last_seq[anchor_key] = seq
 
-                if ready:
-                    avg_val = avg.average()
-                    
-                    # Use slot number as anchor ID (slot 1 = anchor 1, slot 2 = anchor 2, etc.)
-                    anchor_id = slot
-                    
-                    # Publish to MQTT
-                    topic = f"{MQTT_TOPIC_BASE}/{anchor_id}/range"
-                    payload = json.dumps({
-                        "anchor_id": anchor_id,
-                        "tag_id": f"0x{tagid:04X}",
-                        "slot": slot,
-                        "distance_m": round(avg_val, 4),
-                        "mask": f"0x{mask:02X}",
-                        "kalman_enabled": kal_en,
-                        "last_seq": seq,
-                        "timestamp": time.time()
-                    })
-                    
-                    mqtt_client.publish(topic, payload, qos=1)
-                    
-                    print(
-                        f"[MQTT] {topic}\n"
-                        f"        Distance: {avg_val:.4f} m | "
-                        f"Tag: 0x{tagid:04X} | Seq: {seq}"
-                    )
-                    
-                    avg.reset()
+                    avg = averagers[anchor_key]
+                    ready = avg.add(corrected_m)
+
+                    if ready:
+                        avg_val = avg.average()
+                        
+                        # Use slot number as anchor ID (slot 1 = anchor 1, slot 2 = anchor 2, etc.)
+                        anchor_id = slot
+                        
+                        # Publish to MQTT
+                        topic = f"{MQTT_TOPIC_BASE}/{anchor_id}/range"
+                        payload = json.dumps({
+                            "anchor_id": anchor_id,
+                            "tag_id": f"0x{tagid:04X}",
+                            "slot": slot,
+                            "distance_m": round(avg_val, 4),
+                            "mask": f"0x{mask:02X}",
+                            "kalman_enabled": kal_en,
+                            "last_seq": seq,
+                            "timestamp": time.time()
+                        })
+                        
+                        mqtt_client.publish(topic, payload, qos=1)
+                        
+                        print(
+                            f"[MQTT] {topic}\n"
+                            f"        Distance: {avg_val:.4f} m | "
+                            f"Tag: 0x{tagid:04X} | Seq: {seq}"
+                        )
+                        
+                        avg.reset()
 
             time.sleep(0.01)
 
