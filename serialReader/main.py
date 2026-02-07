@@ -1,7 +1,7 @@
 import serial
 import time
 
-PORT = "COM9"
+PORT = "/dev/tty.usbmodem1101"
 BAUD = 115200
 
 def bytes_to_hex(b: bytes) -> str:
